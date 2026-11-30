@@ -69,6 +69,123 @@ function measureRules(image){
  }
  return rules;
 }
+// Use fine colour bands for very light surfaces. A closed area alone is
+// ambiguous (for example, a text box with a stroke). Verify that the pixels
+// outside the body darken and then recover gradually along several sides.
+function shadowSurfaces(pixels,w,h,scale,queue){
+ const keys=new Int32Array(w*h);
+ for(let p=0;p<keys.length;p++){
+   const i=p*4,r=pixels[i],g=pixels[i+1],b=pixels[i+2];
+   if(Math.min(r,g,b)>=215)keys[p]=((r>>1)<<14)|((g>>1)<<7)|(b>>1);
+ }
+ const surfaces=[];
+ const component=new Int32Array(keys.length);
+ const luminance=p=>(pixels[4*p]*77+pixels[4*p+1]*150+pixels[4*p+2]*29)/256;
+ for(let seed=0;seed<keys.length;seed++){
+   const key=keys[seed];
+   if(!key||component[seed])continue;
+   let head=0,tail=1,left=w,right=0,top=h,bottom=0;
+   const label=seed+1;component[seed]=label;queue[0]=seed;
+   function enqueue(p){if(!component[p]&&keys[p]===key){component[p]=label;queue[tail++]=p}}
+   while(head<tail){
+     const p=queue[head++],x=p%w,y=(p/w)|0;
+     left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+     if(x>0)enqueue(p-1);
+     if(x+1<w)enqueue(p+1);
+     if(y>0)enqueue(p-w);
+     if(y+1<h)enqueue(p+w);
+   }
+   if(left<1||top<1||right>=w-1||bottom>=h-1||right-left<24||bottom-top<10||
+      tail<(right-left+1)*(bottom-top+1)*.50)continue;
+   // Medians of central scanlines tolerate JPEG speckles along the edge.
+   const xs=[],xe=[],ys=[],ye=[];
+   for(let k=0;k<9;k++){
+     const f=.22+.07*k,x=Math.round(left+f*(right-left)),y=Math.round(top+f*(bottom-top));
+     let a=left,b=right,c=top,e=bottom;
+     while(a<=right&&component[y*w+a]!==label)a++;
+     while(b>=left&&component[y*w+b]!==label)b--;
+     while(c<=bottom&&component[c*w+x]!==label)c++;
+     while(e>=top&&component[e*w+x]!==label)e--;
+     xs.push(a);xe.push(b);ys.push(c);ye.push(e);
+   }
+   const median=a=>a.sort((a,b)=>a-b)[Math.floor(a.length/2)];
+   const edge=a=>a.sort((a,b)=>a-b);
+   const near=(bound,scan)=>Math.abs(bound-scan)<=1?bound:scan;
+   const x0=near(left,edge(xs)[1]),x1=near(right,edge(xe)[7]);
+   const y0=near(top,edge(ys)[1]),y1=near(bottom,edge(ye)[7]);
+   const bw=x1-x0+1,bh=y1-y0+1;
+   if(bw<24||bh<10)continue;
+   const base=Array.from(pixels.slice(seed*4,seed*4+3)),level=luminance(seed);
+   let supported=0,maxDrop=0,extent=0;
+   for(const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]){
+     let hits=0;
+     for(let k=1;k<=7;k++){
+       const f=.18+k*.08,x=dx?(dx<0?x0:x1):Math.round(x0+f*(bw-1));
+       const y=dy?(dy<0?y0:y1):Math.round(y0+f*(bh-1));
+       let peak=0,peakAt=0,halfway=false;
+       for(let n=1;n<=40;n++){
+         const xx=x+n*dx,yy=y+n*dy;
+         if(xx<0||xx>=w||yy<0||yy>=h)break;
+         const drop=level-luminance(yy*w+xx);
+         if(n<=4&&drop>peak){peak=drop;peakAt=n}
+         if(peak<3||n<=peakAt)continue;
+         if(drop>=1&&drop<=peak-1)halfway=true;
+         if(halfway&&drop<=peak*.55){
+           hits++;extent=Math.max(extent,n*2);maxDrop=Math.max(maxDrop,peak);break;
+         }
+       }
+     }
+     if(hits>=5)supported++;
+   }
+   if(supported<2)continue;
+   // Fit a quarter circle to several scanlines of each connected corner.
+   // The same white pixels outside a rounded corner belong to the backdrop.
+   const radii=[];
+   for(const [x,y,dx,dy] of [[x0,y0,1,1],[x1,y0,-1,1],[x0,y1,1,-1],[x1,y1,-1,-1]]){
+     const estimates=[];
+     for(let depth=0;depth<Math.min(bw,bh)*.25;depth++){
+       let inset=0;
+       while(inset<bw/2&&component[(y+depth*dy)*w+x+inset*dx]!==label)inset++;
+       if(inset<1||inset>=bw/2)continue;
+       // Subpixel edge coverage shifts the first flat pixel towards the interior.
+       const t=depth+.3,edgeInset=inset-.35;
+       estimates.push(t+edgeInset+Math.sqrt(2*t*edgeInset));
+     }
+     radii.push(estimates.length?median(estimates):0);
+   }
+   radii.sort((a,b)=>a-b);
+   const radius=clamp(Math.round((radii[1]+radii[2])/2),0,Math.min(bw,bh)/2);
+   const b=newBlock(x0/scale,y0/scale,bw/scale,bh/scale,'Card','card');
+   b.r=Math.round(radius/scale);
+   surfaces.push({x0,x1,y0,y1,base,radius,b,halo:extent,drop:maxDrop});
+ }
+ return surfaces;
+}
+
+function clearShadowHalo(mask,shadowInk,pixels,w,h,s){
+ const {x0,x1,y0,y1,radius:r,halo,drop,base}=s;
+ const cx=(x0+x1)/2,cy=(y0+y1)/2,halfW=(x1-x0+1)/2,halfH=(y1-y0+1)/2;
+ // Walk outwards only through contiguous shadow-coloured pixels. A gap of
+ // background ends the run and keeps nearby labels and rules independent.
+ function scan(x,y,dx,dy){
+   for(let n=0;n<=halo&&x>=0&&x<w&&y>=0&&y<h;n++,x+=dx,y+=dy){
+     const p=y*w+x,i=p*4;
+     const dark=base.map((v,c)=>v-pixels[i+c]);
+     if(Math.max(...dark)<2||Math.min(...dark)<-2||Math.max(...dark)>drop+8)break;
+     mask[p]=0;shadowInk[p]=1;
+   }
+ }
+ function inset(distance){return distance<=0?0:r-Math.sqrt(Math.max(0,r*r-distance*distance))}
+ for(let x=x0;x<=x1;x++){
+   const pad=Math.round(inset(Math.abs(x-cx)-halfW+r));
+   scan(x,y0+pad-1,0,-1);scan(x,y1-pad+1,0,1);
+ }
+ for(let y=y0;y<=y1;y++){
+   const pad=Math.round(inset(Math.abs(y-cy)-halfH+r));
+   scan(x0+pad-1,y,-1,0);scan(x1-pad+1,y,1,0);
+ }
+}
+
 function analyse(image,detail='all'){
  const scale=Math.min(1,800/Math.max(image.width,image.height)), w=Math.max(1,Math.round(image.width*scale)),h=Math.max(1,Math.round(image.height*scale));let c=document.createElement('canvas');c.width=w;c.height=h;let g=c.getContext('2d',{willReadFrequently:true});g.fillStyle="#fff";g.fillRect(0,0,w,h);g.drawImage(image,0,0,w,h);let d=g.getImageData(0,0,w,h).data;
  // Estimate the backdrop from area and perimeter support so a large inset card
@@ -111,6 +228,17 @@ function analyse(image,detail='all'){
    }
    if(bw<48||bh<18||area<w*h*.003||area>w*h*.9)continue;
    let backgroundDiff=Math.abs(base[0]-bg[0])+Math.abs(base[1]-bg[1])+Math.abs(base[2]-bg[2]);if(backgroundDiff<35){if((x0===0&&x1===w-1&&bh>h*.25)||(y0===0&&y1===h-1&&bw>w*.35))continue;let count=0,distinct=0;for(let k=0;k<16;k++){let x=Math.round(x0+(x1-x0)*(k+.5)/16),y=Math.round(y0+(y1-y0)*(k+.5)/16);for(let [xx,yy] of [[x,y0-Math.min(5,y0)],[x,y1+Math.min(5,h-1-y1)],[x0-Math.min(5,x0),y],[x1+Math.min(5,w-1-x1),y]]){if(xx<0||xx>=w||yy<0||yy>=h||(xx>=x0&&xx<=x1&&yy>=y0&&yy<=y1))continue;let i=(yy*w+xx)*4;count++;let delta=Math.abs(d[i]-base[0])+Math.abs(d[i+1]-base[1])+Math.abs(d[i+2]-base[2]);let fx=xx<x0?Math.max(0,x0-10):xx>x1?Math.min(w-1,x1+10):xx,fy=yy<y0?Math.max(0,y0-10):yy>y1?Math.min(h-1,y1+10):yy,fi=(fy*w+fx)*4,farDiff=Math.abs(d[fi]-base[0])+Math.abs(d[fi+1]-base[1])+Math.abs(d[fi+2]-base[2]);if(delta>15&&(delta<100||farDiff>15))distinct++}}if(count<12||distinct/count<.65)continue}let topStart=x0;while(topStart<=x1&&colorKey(y0*w+topStart)!==key)topStart++;let radius=clamp(topStart-x0,0,Math.min(bw,bh)/2);if(radius>Math.min(bw,bh)*.32)continue;let b=newBlock(x0/scale,y0/scale,bw/scale,bh/scale,'Card','card');let color=state.defaultColor.match(/[0-9a-f]{2}/gi).map(v=>Math.round(255-(255-parseInt(v,16))*.75));b.color='#'+color.map(v=>v.toString(16).padStart(2,'0')).join('');b.r=Math.round(radius/scale);surfaces.push({x0,y0,x1,y1,base,radius,b})}
+ const elevated=shadowSurfaces(d,w,h,scale,surfaceQueue);
+ for(const card of elevated){
+   const sameBounds=s=>Math.abs(s.x0-card.x0)<=3&&Math.abs(s.x1-card.x1)<=3&&
+     Math.abs(s.y0-card.y0)<=3&&Math.abs(s.y1-card.y1)<=3;
+   // Preserve the atomic layer for compact icon tiles.
+   const icon=iconTiles.find(sameBounds);
+   if(icon){icon.b.r=card.b.r;continue}
+   surfaces=surfaces.filter(s=>!sameBounds(s));
+   surfaces.push(card);
+ }
+ surfaces.sort((a,b)=>b.b.w*b.b.h-a.b.w*a.b.h);
  // Detect photograph-like tiles by colour diversity and mid-frequency texture. Keep only
  // locally consistent, high-contrast extremes in those regions (e.g. text over a photo).
  let tileSize=24,cols=Math.ceil(w/tileSize),rows=Math.ceil(h/tileSize),tiles=[];
@@ -118,6 +246,8 @@ function analyse(image,detail='all'){
  let mask=new Uint8Array(w*h);for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){let i=(y*w+x)*4,tile=tiles[Math.floor(y/tileSize)*cols+Math.floor(x/tileSize)],diff=Math.abs(d[i]-bg[0])+Math.abs(d[i+1]-bg[1])+Math.abs(d[i+2]-bg[2]);if(d[i+3]<=40)continue;if(!tile.photo){if(diff>95||lightRatio(grayscale[y*w+x],backgroundLight)>1.22)mask[y*w+x]=1;continue}let lum=(d[i]*77+d[i+1]*150+d[i+2]*29)/256;if(Math.abs(lum-tile.mean)<75)continue;let similar=0;for(let delta of [-4,4,-w*4,w*4])if(Math.abs(d[i]-d[i+delta])+Math.abs(d[i+1]-d[i+delta+1])+Math.abs(d[i+2]-d[i+delta+2])<45)similar++;if(similar>=2)mask[y*w+x]=1}
  // Replace the container's fill in the foreground mask with its local contents.
  for(let surface of surfaces){let {x0,y0,x1,y1,base,radius}=surface;for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){let dx=Math.max(x0+radius-x,0,x-(x1-radius)),dy=Math.max(y0+radius-y,0,y-(y1-radius));if(x-x0<3||x1-x<3||y-y0<3||y1-y<3||dx*dx+dy*dy>radius*radius){mask[y*w+x]=0;continue}let i=(y*w+x)*4,diff=Math.abs(d[i]-base[0])+Math.abs(d[i+1]-base[1])+Math.abs(d[i+2]-base[2]);mask[y*w+x]=d[i+3]>40&&diff>24?1:0}}
+ const shadowInk=elevated.length?new Uint8Array(w*h):null;
+ for(const card of elevated)clearShadowHalo(mask,shadowInk,d,w,h,card);
  // Include the soft edge around the tile so its corner pixels do not
  // become separate layers after grouping the remaining mask.
  for(const {x0,y0,x1,y1} of iconTiles){
@@ -131,7 +261,16 @@ function analyse(image,detail='all'){
  // Outlines already carry their border. Keep standalone rules independent
  // of nearby labels by removing their footprint before glyph dilation.
  const borders=[...outlines,...surfaces.map(s=>s.b)];
- const rules=measureRules(image).filter(line=>!iconTiles.some(({b})=>
+ const rules=measureRules(image).filter(line=>!elevated.some(s=>{
+   const horizontal=line.w>line.h,card=s.b;
+   const midX=(line.x+line.w/2)*scale,midY=(line.y+line.h/2)*scale;
+   const along=horizontal?midX:midY;
+   if(along<(horizontal?s.x0:s.y0)||along>(horizontal?s.x1:s.y1))return false;
+   const gap=horizontal?Math.max(s.y0-midY,midY-s.y1):Math.max(s.x0-midX,midX-s.x1);
+   if(gap<0||gap>s.halo||line.w>card.w+3/scale||line.h>card.h+3/scale)return false;
+   const xx=clamp(Math.floor(midX),0,w-1),yy=clamp(Math.floor(midY),0,h-1);
+   return !!shadowInk[yy*w+xx];
+ })&&!iconTiles.some(({b})=>
    line.x>=b.x-1&&line.x+line.w<=b.x+b.w+1&&line.y>=b.y-1&&line.y+line.h<=b.y+b.h+1
  )&&!borders.some(b=>{
    const horizontal=line.w>line.h,tolerance=2/scale;
