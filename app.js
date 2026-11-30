@@ -69,6 +69,87 @@ function measureRules(image){
  }
  return rules;
 }
+// Segment the contents before glyph dilation. At a small analysis scale even
+// a normal gap between an avatar and its label can be narrower than two glyphs.
+function mediaRowParts(pixels,stride,s,scale){
+ const width=s.x1-s.x0+1,height=s.y1-s.y0+1;
+ if(width<height*1.6||height<16||width<48)return [];
+ const ink=new Uint8Array(width*height),seen=new Uint8Array(ink.length);
+ const queue=new Int32Array(ink.length);
+ for(let y=2;y<height-2;y++)for(let x=2;x<width-2;x++){
+   const i=((s.y0+y)*stride+s.x0+x)*4;
+   const distance=Math.max(Math.abs(pixels[i]-s.base[0]),Math.abs(pixels[i+1]-s.base[1]),Math.abs(pixels[i+2]-s.base[2]));
+   ink[y*width+x]=distance>=13;
+ }
+ const parts=[];
+ function part(x,y,w,h,type,r){
+   const b=newBlock((x+s.x0)/scale,(y+s.y0)/scale,w/scale,h/scale,'',type);
+   b.r=Math.round(r/scale);return {x0:s.x0+x,y0:s.y0+y,x1:s.x0+x+w-1,y1:s.y0+y+h-1,b};
+ }
+ for(let seed=0;seed<ink.length;seed++){
+   if(!ink[seed]||seen[seed])continue;
+   let left=width,top=height,right=0,bottom=0,head=0,tail=1;
+   queue[0]=seed;seen[seed]=1;
+   while(head<tail){
+     const p=queue[head++],x=p%width,y=(p/width)|0;
+     left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+     for(const next of [p-1,p+1,p-width,p+width]){
+       if(ink[next]&&!seen[next]){seen[next]=1;queue[tail++]=next}
+     }
+   }
+   const pw=right-left+1,ph=bottom-top+1;
+   if(ph<Math.max(10,height*.23)||pw<ph*.63||pw>ph*1.8||pw>width*.55||
+      tail<pw*ph*.53||top<=2||left<=2||bottom>=height-3||right>=width-3)continue;
+   const colors=new Set(),lo=new Int32Array(ph).fill(width),hi=new Int32Array(ph).fill(-1);
+   for(let k=0;k<tail;k++){
+     const p=queue[k],x=p%width,y=(p/width)|0,i=((y+s.y0)*stride+x+s.x0)*4;
+     colors.add(((pixels[i]>>4)<<8)|((pixels[i+1]>>4)<<4)|(pixels[i+2]>>4));
+     lo[y-top]=Math.min(lo[y-top],x);hi[y-top]=Math.max(hi[y-top],x);
+   }
+   if(colors.size<20)continue;
+   const boundary=[];
+   for(let y=0;y<ph;y++)boundary.push([lo[y],y],[hi[y],y]);
+   const hull=d3.polygonHull(boundary);
+   const area=Math.abs(d3.polygonArea(hull)),perimeter=d3.polygonLength(hull);
+   const circularity=4*Math.PI*area/(perimeter*perimeter);
+   const round=circularity>.91&&Math.min(pw,ph)/Math.max(pw,ph)>.89&&area/(pw*ph)<.86;
+   parts.push(part(left,top,pw,ph,'image',round?Math.min(pw,ph)/2:Math.min(6*scale,ph*.08)));
+ }
+ // Project ink on either side of a thumbnail into baselines, then split each
+ // baseline at gaps larger than normal word spacing (prices, distances, etc.).
+ const photos=parts.slice();
+ for(const photo of photos){
+   const top=photo.y0-s.y0,bottom=photo.y1-s.y0;
+   const left=photo.x0-s.x0,right=photo.x1-s.x0;
+   const a=left<width-right?right+2:2,b=left<width-right?width-3:left-2;
+   if(b-a<10)continue;
+   const rowHasInk=y=>ink.subarray(y*width+a,y*width+b+1).some(Boolean);
+   let y=top;
+   while(y<=bottom){
+     if(!rowHasInk(y)){y++;continue}
+     const y0=y;
+     while(y<=bottom&&rowHasInk(y))y++;
+     const lineHeight=y-y0;
+     if(lineHeight<3||lineHeight>(bottom-top+1)*.45)continue;
+     let start=-1,end=-1,minY=y,maxY=y0;
+     function finish(){
+       if(start>=0&&end-start>=maxY-minY&&maxY-minY>=2)
+         parts.push(part(start,minY,end-start+1,maxY-minY+1,'text',(maxY-minY+1)/2));
+       start=-1;minY=y;maxY=y0;
+     }
+     for(let x=a;x<=b;x++){
+       if(start>=0&&x-end>Math.max(3,lineHeight*.65))finish();
+       for(let yy=y0;yy<y;yy++)if(ink[yy*width+x]){
+         if(start<0)start=x;
+         end=x;minY=Math.min(minY,yy);maxY=Math.max(maxY,yy);
+       }
+     }
+     finish();
+   }
+ }
+ return parts;
+}
+
 // Use fine colour bands for very light surfaces. A closed area alone is
 // ambiguous (for example, a text box with a stroke). Verify that the pixels
 // outside the body darken and then recover gradually along several sides.
@@ -137,7 +218,25 @@ function shadowSurfaces(pixels,w,h,scale,queue){
      }
      if(hits>=5)supported++;
    }
-   if(supported<2)continue;
+   // A textured backdrop (such as a street map) can interrupt the shadow.
+   // Accept a media card there only with four coherent boundaries and content.
+   let parts;
+   if(supported<2){
+     const edges=[[-1,0],[1,0],[0,-1],[0,1]];
+     const bordered=edges.every(([dx,dy])=>{
+       let hits=0;
+       for(let k=1;k<10;k++){
+         const x=dx?(dx<0?x0:x1):Math.round(x0+bw*k/10);
+         const y=dy?(dy<0?y0:y1):Math.round(y0+bh*k/10);
+         const xx=clamp(x+2*dx,0,w-1),yy=clamp(y+2*dy,0,h-1);
+         if(component[(y-dy)*w+x-dx]===label&&Math.abs(level-luminance(yy*w+xx))>=3)hits++;
+       }
+       return hits>=5;
+     });
+     if(!bordered)continue;
+     parts=mediaRowParts(pixels,w,{x0,x1,y0,y1,base},scale);
+     if(!parts.some(p=>p.b.type==='text'))continue;
+   }
    // Fit a quarter circle to several scanlines of each connected corner.
    // The same white pixels outside a rounded corner belong to the backdrop.
    const radii=[];
@@ -157,7 +256,7 @@ function shadowSurfaces(pixels,w,h,scale,queue){
    const radius=clamp(Math.round((radii[1]+radii[2])/2),0,Math.min(bw,bh)/2);
    const b=newBlock(x0/scale,y0/scale,bw/scale,bh/scale,'Card','card');
    b.r=Math.round(radius/scale);
-   surfaces.push({x0,x1,y0,y1,base,radius,b,halo:extent,drop:maxDrop});
+   surfaces.push({x0,x1,y0,y1,base,radius,b,parts,halo:extent,drop:maxDrop});
  }
  return surfaces;
 }
@@ -248,6 +347,17 @@ function analyse(image,detail='all'){
  for(let surface of surfaces){let {x0,y0,x1,y1,base,radius}=surface;for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){let dx=Math.max(x0+radius-x,0,x-(x1-radius)),dy=Math.max(y0+radius-y,0,y-(y1-radius));if(x-x0<3||x1-x<3||y-y0<3||y1-y<3||dx*dx+dy*dy>radius*radius){mask[y*w+x]=0;continue}let i=(y*w+x)*4,diff=Math.abs(d[i]-base[0])+Math.abs(d[i+1]-base[1])+Math.abs(d[i+2]-base[2]);mask[y*w+x]=d[i+3]>40&&diff>24?1:0}}
  const shadowInk=elevated.length?new Uint8Array(w*h):null;
  for(const card of elevated)clearShadowHalo(mask,shadowInk,d,w,h,card);
+ const content=[];
+ for(const s of [...surfaces].reverse()){
+   const hasNestedCard=surfaces.some(other=>other!==s&&other.x0>s.x0&&other.x1<s.x1&&other.y0>s.y0&&other.y1<s.y1);
+   if(hasNestedCard)continue;
+   const parts=s.parts??mediaRowParts(d,w,s,scale);
+   for(const part of parts){
+     if(content.some(p=>p.x0<=part.x1&&part.x0<=p.x1&&p.y0<=part.y1&&part.y0<=p.y1))continue;
+     content.push(part);
+     for(let y=part.y0-1;y<=part.y1+1;y++)mask.fill(0,y*w+part.x0-1,y*w+part.x1+2);
+   }
+ }
  // Include the soft edge around the tile so its corner pixels do not
  // become separate layers after grouping the remaining mask.
  for(const {x0,y0,x1,y1} of iconTiles){
@@ -261,6 +371,7 @@ function analyse(image,detail='all'){
  // Outlines already carry their border. Keep standalone rules independent
  // of nearby labels by removing their footprint before glyph dilation.
  const borders=[...outlines,...surfaces.map(s=>s.b)];
+ const protectedParts=[...iconTiles,...content];
  const rules=measureRules(image).filter(line=>!elevated.some(s=>{
    const horizontal=line.w>line.h,card=s.b;
    const midX=(line.x+line.w/2)*scale,midY=(line.y+line.h/2)*scale;
@@ -270,7 +381,7 @@ function analyse(image,detail='all'){
    if(gap<0||gap>s.halo||line.w>card.w+3/scale||line.h>card.h+3/scale)return false;
    const xx=clamp(Math.floor(midX),0,w-1),yy=clamp(Math.floor(midY),0,h-1);
    return !!shadowInk[yy*w+xx];
- })&&!iconTiles.some(({b})=>
+ })&&!protectedParts.some(({b})=>
    line.x>=b.x-1&&line.x+line.w<=b.x+b.w+1&&line.y>=b.y-1&&line.y+line.h<=b.y+b.h+1
  )&&!borders.some(b=>{
    const horizontal=line.w>line.h,tolerance=2/scale;
@@ -317,7 +428,7 @@ function analyse(image,detail='all'){
    const labels=new Set(rowLabels);
    out=simplifyBlocks(out,w/scale,h/scale,labels);
  }
- out.push(...iconTiles.map(tile=>tile.b));
+ out.push(...iconTiles.map(tile=>tile.b),...content.map(p=>p.b));
  out=harmonizeCards(out);normalizeNavigationIcons(out,image.width,image.height);
  out.push(...rules.filter(line=>!rowLabels.some(label=>
    line.x>=label.x&&line.x+line.w<=label.x+label.w&&line.y>=label.y&&line.y+line.h<=label.y+label.h
@@ -329,6 +440,7 @@ function analyse(image,detail='all'){
  const cards=out.filter(b=>b.type==='card').sort((a,b)=>b.w*b.h-a.w*a.h);
  const contains=(a,b)=>a.w*a.h>b.w*b.h&&b.x+b.w/2>a.x&&b.x+b.w/2<a.x+a.w&&b.y+b.h/2>a.y&&b.y+b.h/2<a.y+a.h;
  const surfaceLight=new Map([...surfaces,...iconTiles].map(s=>[s.b.id,relativeLight(...s.base)]));
+ const contentIds=new Set(content.map(p=>p.b.id));
  const smallestFirst=[...cards].reverse();
  for(const block of [...cards,...out.filter(b=>b.type!=='card')]){
    const parent=smallestFirst.find(card=>contains(card,block));
@@ -344,7 +456,7 @@ function analyse(image,detail='all'){
      const step=Math.max(1,Math.floor(Math.sqrt((right-left)*(bottom-top)/1800)));
      for(let y=top;y<bottom;y+=step)for(let x=left;x<right;x+=step){
        const pixel=y*w+x,r=lightRatio(grayscale[pixel],localLight);
-       if(r>1.04&&(mask[pixel]||block.type==='outline'||block.type==='line'))ratios.push(r);
+       if(r>1.04&&(contentIds.has(block.id)||mask[pixel]||block.type==='outline'||block.type==='line'))ratios.push(r);
      }
      ratios.sort((a,b)=>a-b);
      ratio=ratios[Math.floor(ratios.length*.7)]??1;
