@@ -7,3 +7,11 @@
 .recognition-hint{color:#9999a6;font-size:10px;line-height:1.5;margin:8px 0 12px}.section .secondary{font-size:11px}.section .field-label select{cursor:pointer}
 
 .stage::-webkit-scrollbar{width:10px;height:10px}.stage::-webkit-scrollbar-track{background:#ececf1}.stage::-webkit-scrollbar-thumb{background:#aaa9b8;border:2px solid #ececf1;border-radius:8px}.stage::-webkit-scrollbar-corner{background:#ececf1}
+
+.stage:focus{outline:none}
+#overlay{touch-action:none}
+.draw-rectangle #overlay,.draw-rectangle .selection{cursor:crosshair}
+.marquee,.rectangle-preview{position:absolute;pointer-events:none;border:1px solid #6955e9}
+.marquee{background:#6955e91a}
+#drawRectangle[aria-pressed="true"]{color:#6955e9;background:#eeeaff;border-radius:6px}
+.drag-copy,#stage.drag-copy .selection{cursor:copy}
